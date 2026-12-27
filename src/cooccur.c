@@ -160,11 +160,23 @@ int merge_write(CRECID new, CRECID *old, FILE *fout) {
     return 1; // Actually wrote to file
 }
 
+/* An empty or exhausted run contributes no entry to the queue. */
+static int enqueue_next(FILE *file, int id, CRECID *pq, int *size) {
+    CRECID next;
+    size_t bytes = fread(&next, 1, sizeof(CREC), file);
+    if (bytes == 0 && feof(file) && !ferror(file)) return 0;
+    if (bytes != sizeof(CREC)) return 1;
+    next.id = id;
+    (*size)++;
+    insert(pq, next, *size);
+    return 0;
+}
+
 /* Merge [num] sorted files of cooccurrence records */
 int merge_files(int num) {
-    int i, size;
+    int i, size = 0, have_old = 0;
     long long counter = 0;
-    CRECID *pq, new, old;
+    CRECID *pq, old;
     char filename[200];
     FILE **fid, *fout;
     fid = calloc(num, sizeof(FILE));
@@ -177,38 +189,28 @@ int merge_files(int num) {
         sprintf(filename,"%s_%04d.bin",file_head,i);
         fid[i] = fopen(filename,"rb");
         if (fid[i] == NULL) {log_file_loading_error("file", filename); free_fid(fid, num); free(pq); return 1;}
-        fread(&new, sizeof(CREC), 1, fid[i]);
-        new.id = i;
-        insert(pq,new,i+1);
+        if (enqueue_next(fid[i], i, pq, &size)) goto read_error;
     }
-    
-    /* Pop top node, save it in old to see if the next entry is a duplicate */
-    size = num;
-    old = pq[0];
-    i = pq[0].id;
-    delete(pq, size);
-    fread(&new, sizeof(CREC), 1, fid[i]);
-    if (feof(fid[i])) size--;
-    else {
-        new.id = i;
-        insert(pq, new, size);
-    }
-    
-    /* Repeatedly pop top node and fill priority queue until files have reached EOF */
+
+    /* Pop the smallest record and refill from the same run. */
     while (size > 0) {
-        counter += merge_write(pq[0], &old, fout); // Only count the lines written to file, not duplicates
-        if ((counter%100000) == 0) if (verbose > 1) fprintf(stderr,"\033[39G%lld lines.",counter);
+        if (!have_old) {
+            old = pq[0];
+            have_old = 1;
+        } else {
+            counter += merge_write(pq[0], &old, fout);
+            if (verbose > 1 && counter % 100000 == 0) fprintf(stderr,"\033[39G%lld lines.",counter);
+        }
         i = pq[0].id;
         delete(pq, size);
-        fread(&new, sizeof(CREC), 1, fid[i]);
-        if (feof(fid[i])) size--;
-        else {
-            new.id = i;
-            insert(pq, new, size);
-        }
+        size--;
+        if (enqueue_next(fid[i], i, pq, &size)) goto read_error;
     }
-    fwrite(&old, sizeof(CREC), 1, fout);
-    fprintf(stderr,"\033[0GMerging cooccurrence files: processed %lld lines.\n",++counter);
+    if (have_old) {
+        fwrite(&old, sizeof(CREC), 1, fout);
+        counter++;
+    }
+    fprintf(stderr,"\033[0GMerging cooccurrence files: processed %lld lines.\n",counter);
     for (i=0;i<num;i++) {
         sprintf(filename,"%s_%04d.bin",file_head,i);
         remove(filename);
@@ -217,6 +219,12 @@ int merge_files(int num) {
     free_fid(fid, num);
     free(pq);
     return 0;
+
+read_error:
+    fprintf(stderr, "Error reading cooccurrence file %s_%04d.bin\n", file_head, i);
+    free_fid(fid, num);
+    free(pq);
+    return 1;
 }
 
 void free_resources(HASHREC** vocab_hash, CREC *cr, long long *lookup, 
